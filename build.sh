@@ -3,9 +3,10 @@
 set -x
 set -e
 
-rm -rf ./bin/
-mkdir bin;
+rm -rf ./bin/ ./bin-test/
+mkdir bin bin-test
 
-javac -cp 'lib/*' $(find src -name "*.java") $(find test -name "*.java") -d bin
+javac --release 11 -cp 'lib/*' $(find src -name "*.java") -d bin
+javac --release 11 -cp 'lib/*:bin' $(find test -name "*.java") -d bin-test
 cp src/log4j.properties bin
-cd bin && jar -cvf ./java-linkchecker-$(git describe).jar $(find . -name "*.class")
+cd bin && jar -cf ./java-linkchecker-$(git describe).jar $(find . -name "*.class")
