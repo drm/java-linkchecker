@@ -41,18 +41,21 @@ fetch() {
 	}
 
 	fetch_maven_deps \
-		'org.apache.httpcomponents:httpclient:4.5.12' \
-		'commons-cli:commons-cli:1.4' \
-		'junit:junit:4.12' \
-		'org.slf4j:slf4j-log4j12:1.7.7' \
-		'org.jsoup:jsoup:1.11.3'
+		'org.apache.httpcomponents:httpclient:4.5.14' \
+		'commons-codec:commons-codec:1.16.1' \
+		'org.jsoup:jsoup:1.17.2' \
+		'org.slf4j:slf4j-reload4j:1.7.36' \
+		'ch.qos.reload4j:reload4j:1.2.25'
 
-	curl -sL https://github.com/drm/java-redis-client/releases/download/v2.1.0/java-redis-client-v2.1.0--javac-11.0.9.1.jar -o ./java-redis-client-v2.1.0.jar
-	curl -sL https://github.com/drm/java-redis-collections/releases/download/v1.1.1/java-redis-collections-v1.1.1--javac-11.0.9.1.jar -o ./java-redis-collections-v1.1.1.jar
+	mkdir -p "$ROOT/test"
+	(ROOT="$ROOT/test" fetch_maven_deps 'junit:junit:4.13.2')
+
+	curl -sL https://github.com/drm/java-redis-client/releases/download/v2.1.1/java-redis-client-v2.1.1.jar -o ./java-redis-client-v2.1.1.jar
+	curl -sL https://github.com/drm/java-redis-collections/releases/download/v1.1.2/java-redis-collections-v1.1.2.jar -o ./java-redis-collections-v1.1.2.jar
 }
 
 clean() {
-	rm -f *.jar;
+	rm -f *.jar test/*.jar;
 }
 
 if [[ "$1" == "" ]]; then
