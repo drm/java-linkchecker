@@ -1,6 +1,5 @@
 package nl.melp.linkchecker.backend;
 
-import nl.melp.linkchecker.Fetcher.Result;
 import nl.melp.linkchecker.RunConfig;
 import nl.melp.linkchecker.Status;
 import org.slf4j.Logger;
@@ -26,6 +25,11 @@ public class InMemory extends Status {
 				this.put((K)key, (Set<V>)ret);
 			}
 			return (Set<V>)ret;
+		}
+
+		@Override
+		public boolean containsKey(Object key) {
+			return super.get(key) != null;
 		}
 	}
 
@@ -79,16 +83,13 @@ public class InMemory extends Status {
 			new HashMap<>(),
 			new SetQueue<>(),
 			new MappedSet<>(),
-			new MappedSet<>()
+			new MappedSet<>(),
+			new HashMap<>()
 		);
 	}
 
-	protected InMemory(Logger logger, RunConfig config, Map<URI, Integer> statuses, Set<URI> urls, Map<URI, Set<URI>> reverseLinks, Map<URI, Set<String>> invalidUrls) {
-		super(logger, config, statuses, urls, reverseLinks, invalidUrls);
-	}
-
-	@Override
-	public synchronized void add(Result fetched) {
-		super.add(fetched);
+	protected InMemory(Logger logger, RunConfig config, Map<URI, Integer> statuses, Set<URI> urls, Map<URI, Set<URI>> reverseLinks, Map<URI, Set<String>> invalidUrls, Map<URI, String> redirects) {
+		super(logger, config, statuses, urls, reverseLinks, invalidUrls, redirects);
+		init();
 	}
 }

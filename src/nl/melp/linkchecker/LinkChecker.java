@@ -2,6 +2,9 @@ package nl.melp.linkchecker;
 
 import nl.melp.linkchecker.Fetcher.Result;
 import nl.melp.redis.Redis;
+import nl.melp.redis.collections.ISerializer;
+import nl.melp.redis.collections.SerializedHashMap;
+import nl.melp.redis.collections.Serializers;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -12,31 +15,35 @@ import java.net.URI;
 import java.security.KeyManagementException;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
-import java.util.HashMap;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
-import java.util.Set;
-import java.util.concurrent.BlockingDeque;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class LinkChecker {
 	private static final Logger logger = LoggerFactory.getLogger(LinkChecker.class);
-	private final BlockingDeque<CloseableHttpClient> clients;
+	public static final int EXIT_INCOMPLETE = 3;
+
 	final Status status;
 	private final RunConfig config;
 	private final ExecutorService executor;
 	private final ScheduledExecutorService loggerService;
 	private final Fetcher fetcher;
-	private int timeout = 30;
-	private final Set<ExecutorService> executorServices;
+	private final CloseableHttpClient httpClient;
 	private final LogMonitor logMonitor;
+	private final AtomicInteger failures = new AtomicInteger(0);
 
 	public LinkChecker(RunConfig config, Status status, Fetcher fetcher) {
 		this.fetcher = fetcher;
@@ -55,98 +62,98 @@ public class LinkChecker {
 			t.setName("log-monitor");
 			return t;
 		});
-
-		this.clients = new LinkedBlockingDeque<>(config.getNumThreads());
-		for (int i = 0; i < config.getNumThreads(); i++) {
-			clients.offer(config.createHttpClient());
-		}
-
-		executorServices = new HashSet<>();
-		logMonitor = new LogMonitor(logger, this.status);
-
-		executorServices.add(executor);
-		executorServices.add(loggerService);
+		this.httpClient = config.createHttpClient();
+		this.logMonitor = new LogMonitor(logger, this.status);
 	}
 
-	public void run() throws InterruptedException {
-		HashMap<Future<?>, Long> startedAt = new HashMap<>();
+	/**
+	 * Crawls until the queue is drained. Returns the number of fetches that died with an unexpected exception;
+	 * their URLs are left without a status.
+	 */
+	public int run() throws InterruptedException {
 		loggerService.scheduleAtFixedRate(logMonitor::log, 0, 5, TimeUnit.SECONDS);
 
+		Semaphore inFlight = new Semaphore(config.getNumThreads());
+		List<Future<?>> pending = new ArrayList<>();
+		boolean skipResolved = config.hasFlag("resume");
 		int i = 0;
-		AtomicInteger size = new AtomicInteger(status.urls.size());
+		int size = status.urls.size();
 		for (final URI url : status.urls) {
-			CloseableHttpClient httpClient = clients.take();
-			startedAt.put(executor.submit(
-				() -> {
+			i++;
+			if (!(skipResolved && status.statuses.containsKey(url))) {
+				inFlight.acquire();
+				pending.add(executor.submit(() -> {
 					try {
-						// give the system some rest (if configured)
 						if (this.config.getDelayMs() > 0) {
 							Thread.sleep(this.config.getDelayMs());
 						}
 						logger.trace("OPENING " + url);
 						status.add(fetcher.fetch(httpClient, url));
 					} catch (IllegalArgumentException e) {
-						logger.warn(String.format("Error opening url %s (%s: %s); referred to by (at least) %s", url, e.getClass().getCanonicalName(), e.getMessage(), new HashSet<>(status.reverseLinks.getOrDefault(url, null))), e);
+						logger.warn(String.format("Error opening url %s (%s: %s); referred to by (at least) %s", url, e.getClass().getCanonicalName(), e.getMessage(), new HashSet<>(status.reverseLinks.get(url))));
 						status.add(new Result(url, 0, null, null));
 					} catch (InterruptedException e) {
-						e.printStackTrace();
 						Thread.currentThread().interrupt();
 						status.add(new Result(url, 0, null, null));
 					} finally {
-						clients.offer(httpClient);
+						inFlight.release();
 					}
-				}
-			), System.currentTimeMillis());
+				}));
+			}
 
-			i ++;
-			if (i < size.get()) {
-				if (i % config.getNumThreads() == 0) {
-					Set<Future<?>> remove = new LinkedHashSet<>();
-					startedAt.keySet().forEach((r) -> {
-						if (r.isDone()) {
-							remove.add(r);
-						}
-					});
-					remove.forEach(startedAt::remove);
+			if (i >= size) {
+				size = status.urls.size();
+				if (i >= size) {
+					// The queue looks drained, but the fetches in flight may still add to it.
+					await(pending, true);
 				}
-			} else {
-				size.set(status.urls.size());
-
-				if (i == size.get()) {
-					Set<Future<?>> remove = new LinkedHashSet<>();
-
-					logger.debug("Queue drained, resolving futures");
-					startedAt.keySet().forEach((r) -> {
-						if (!r.isCancelled() && startedAt.get(r) - System.currentTimeMillis() >= timeout * 1000) {
-							r.cancel(false);
-						} else if (startedAt.get(r) - System.currentTimeMillis() >= timeout * 2 * 1000) {
-							r.cancel(true);
-						} else {
-							if (!r.isCancelled()) {
-								try {
-									r.get();
-								} catch (InterruptedException | ExecutionException e) {
-									e.printStackTrace();
-								}
-								remove.add(r);
-							}
-						}
-					});
-					remove.forEach(startedAt::remove);
-				}
+			} else if (pending.size() >= 2 * config.getNumThreads()) {
+				await(pending, false);
 			}
 		}
+		await(pending, true);
 
-		executorServices.forEach(ExecutorService::shutdown);
+		executor.shutdown();
+		loggerService.shutdown();
+		return failures.get();
+	}
+
+	private void await(List<Future<?>> pending, boolean all) throws InterruptedException {
+		Iterator<Future<?>> it = pending.iterator();
+		while (it.hasNext()) {
+			Future<?> f = it.next();
+			if (!all && !f.isDone()) {
+				continue;
+			}
+			try {
+				f.get();
+			} catch (ExecutionException e) {
+				failures.incrementAndGet();
+				logger.error("A fetch died: " + e.getCause(), e.getCause());
+			}
+			it.remove();
+		}
 	}
 
 	public static void main(String[] rawArgs) throws InterruptedException, IOException, KeyManagementException, NoSuchAlgorithmException, KeyStoreException {
 		final RunConfig config = new RunConfig(logger, rawArgs);
+		int failures;
+		int unresolved;
 
 		try (Redis.Managed redis = config.connect()) {
 			Status status = config.createStatus(redis);
+			ISerializer<String> strings = Serializers.of(String.class);
+			Map<String, String> timestamps = new SerializedHashMap<>(strings, strings, redis, config.prefixKeyName("timestamps"));
+			if (config.hasFlag("reset")) {
+				timestamps.clear();
+			}
+			timestamps.remove("stop");
+			timestamps.put(config.hasFlag("reset") ? "start" : "resume", now());
+
 			LinkChecker linkChecker = new LinkChecker(config, status, new Fetcher(logger, config, new HtmlExtractor(logger), new URIResolver(logger)));
-			linkChecker.run();
+			failures = linkChecker.run();
+			timestamps.put("stop", now());
+			unresolved = status.numPending();
 			config.report(redis, linkChecker);
 		} catch (ConnectException e) {
 			throw new RuntimeException(String.format("Error connecting to redis at %s:%s", config.getRedisHost(), config.getRedisPort()), e);
@@ -155,9 +162,25 @@ public class LinkChecker {
 		if (!config.hasFlag("resume") && !config.hasFlag("reset") && !config.hasFlag("report")) {
 			System.err.println("None of --resume, --reset or --report given, no action taken.");
 		}
+		if (failures > 0 || unresolved > 0) {
+			System.err.printf("Incomplete: %d fetches died, %d queued urls have no status%n", failures, unresolved);
+			System.exit(EXIT_INCOMPLETE);
+		}
+	}
+
+	private static String now() {
+		return ZonedDateTime.now(ZoneOffset.UTC).format(DateTimeFormatter.ISO_DATE_TIME);
 	}
 
 	public static boolean isErrorStatus(int v) {
 		return v <= 0 || v >= 400;
+	}
+
+	public static boolean isRedirectStatus(int v) {
+		return v >= 300 && v < 400;
+	}
+
+	public static boolean isReportable(int v) {
+		return isErrorStatus(v) || isRedirectStatus(v);
 	}
 }

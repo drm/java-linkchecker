@@ -1,6 +1,7 @@
 package nl.melp.linkchecker;
 
 import nl.melp.linkchecker.URIResolver.InvalidURIException;
+import org.apache.http.Header;
 import org.apache.http.HttpEntity;
 import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.methods.CloseableHttpResponse;
@@ -15,6 +16,7 @@ import java.util.Set;
 
 public class Fetcher {
 	private static final int timeout = 30;
+	public static final String USER_AGENT = "java-linkchecker (+https://github.com/drm/java-linkchecker)";
 
 	private static final RequestConfig requestConfig = RequestConfig.custom()
 		.setConnectTimeout(timeout * 1000)
@@ -27,12 +29,18 @@ public class Fetcher {
 		private final int statusCode;
 		private final Set<URI> referredLinks;
 		private final Set<String> invalidLinks;
+		private final String redirectLocation;
 
 		public Result(URI uri, int statusCode, Set<URI> referredLinks, Set<String> invalidLinks) {
+			this(uri, statusCode, referredLinks, invalidLinks, null);
+		}
+
+		public Result(URI uri, int statusCode, Set<URI> referredLinks, Set<String> invalidLinks, String redirectLocation) {
 			this.uri = uri;
 			this.statusCode = statusCode;
 			this.referredLinks = referredLinks;
 			this.invalidLinks = invalidLinks;
+			this.redirectLocation = redirectLocation;
 		}
 
 		public URI getUri() {
@@ -49,6 +57,11 @@ public class Fetcher {
 
 		public Set<String> getInvalidLinks() {
 			return invalidLinks;
+		}
+
+		/** The absolute Location of a 3xx response, or null. */
+		public String getRedirectLocation() {
+			return redirectLocation;
 		}
 	}
 
@@ -67,10 +80,17 @@ public class Fetcher {
 	public Result fetch(CloseableHttpClient httpClient, URI url) {
 		var request = new HttpGet(url);
 		request.setConfig(requestConfig);
+		request.setHeader("User-Agent", USER_AGENT);
 		try (CloseableHttpResponse response = httpClient.execute(request)) {
 			int statusCode = response.getStatusLine().getStatusCode();
 
 			logger.trace("Got status " + statusCode + " at " + url);
+
+			String location = null;
+			Header locationHeader = response.getFirstHeader("Location");
+			if (LinkChecker.isRedirectStatus(statusCode) && locationHeader != null) {
+				location = absolute(url, locationHeader.getValue());
+			}
 
 			HttpEntity responseEntity = response.getEntity();
 			Set<URI> links = new LinkedHashSet<>();
@@ -88,9 +108,18 @@ public class Fetcher {
 					}
 				}
 			}
-			return new Result(url, statusCode, links, invalidLinks);
+			return new Result(url, statusCode, links, invalidLinks, location);
 		} catch (IOException e) {
+			logger.info("GET {} failed: {}", url, e.toString());
 			return new Result(url, 0, null, null);
+		}
+	}
+
+	private static String absolute(URI context, String location) {
+		try {
+			return context.resolve(location.trim()).toString();
+		} catch (IllegalArgumentException e) {
+			return location;
 		}
 	}
 }

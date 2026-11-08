@@ -5,6 +5,7 @@ import nl.melp.linkchecker.backend.InMemory;
 import nl.melp.redis.Redis;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,6 +25,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class LinkCheckerTest {
 	private static Logger logger = LoggerFactory.getLogger(LinkCheckerTest.class);
 
+	/** The redis the integration tests use; they are skipped when it is not there. */
+	static Redis.Managed redis() {
+		String host = System.getenv().getOrDefault("REDIS_HOST", "localhost");
+		int port = Integer.parseInt(System.getenv().getOrDefault("REDIS_PORT", "6379"));
+		try {
+			return Redis.connect(host, port);
+		} catch (IOException e) {
+			Assume.assumeNoException("no redis at " + host + ":" + port, e);
+			return null;
+		}
+	}
+
 	private static class MockStatus extends InMemory {
 		public MockStatus(RunConfig config) {
 			super(logger, config);
@@ -36,13 +49,9 @@ public class LinkCheckerTest {
 				previousStatus.statuses,
 				previousStatus.urls,
 				previousStatus.reverseLinks,
-				previousStatus.invalidUrls
+				previousStatus.invalidUrls,
+				previousStatus.redirects
 			);
-		}
-
-		@Override
-		public synchronized void add(Result fetched) {
-			super.add(fetched);
 		}
 	}
 
@@ -105,6 +114,18 @@ public class LinkCheckerTest {
 		}
 	}
 
+	private static URI u(String s) {
+		return URI.create(s);
+	}
+
+	private static Result page(String url, int status, String... links) {
+		Set<URI> referred = new HashSet<>();
+		for (String link : links) {
+			referred.add(u(link));
+		}
+		return new Result(u(url), status, referred, new HashSet<>());
+	}
+
 	@Test
 	public void testRunInMemory() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
 		MockStatus initialState = new MockStatus(new MockRunConfig());
@@ -115,7 +136,7 @@ public class LinkCheckerTest {
 
 	@Test
 	public void testRunInRedis() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException, IOException {
-		try (Redis.Managed redis = Redis.connect("localhost", 6379)) {
+		try (Redis.Managed redis = redis()) {
 			Status redisState = new MockRunConfig().createStatus(redis);
 
 			testRunWithInitialState(redisState);
@@ -216,7 +237,7 @@ public class LinkCheckerTest {
 		Assert.assertFalse(config.shouldFollowLinks(URI.create("http://localhost:8080/xyz/2"), URI.create("http://anotherhost/")));
 		Assert.assertEquals(0, status.invalidUrls.size());
 
-		c.run();
+		Assert.assertEquals(0, c.run());
 
 		Assert.assertEquals(5, status.statuses.size());
 		Assert.assertEquals(1, status.invalidUrls.size());
@@ -238,6 +259,10 @@ public class LinkCheckerTest {
 
 		Assert.assertEquals(1, status.invalidUrls.size());
 
+		// Links that are not followed leave no referer bookkeeping behind, nor do working pages.
+		Assert.assertFalse(status.reverseLinks.containsKey(URI.create("http://anotherhost/")));
+		Assert.assertFalse(status.reverseLinks.containsKey(URI.create("http://localhost:8080/abc")));
+
 		// ---------------------------------------------------------------------------------------------------------
 		// RERUN WITH FOLLOW
 		// ---------------------------------------------------------------------------------------------------------
@@ -254,7 +279,7 @@ public class LinkCheckerTest {
 
 		Assert.assertTrue(status.urls.contains(URI.create("http://localhost:8080/")));
 		Assert.assertTrue(config.shouldFollowLinks(URI.create("http://localhost:8080/xyz/2"), URI.create("http://anotherhost/")));
-		c.run();
+		Assert.assertEquals(0, c.run());
 
 		Assert.assertEquals(1, status.invalidUrls.size());
 		Assert.assertTrue(status.invalidUrls.containsKey(URI.create("http://localhost:8080/xyz")));
@@ -275,6 +300,14 @@ public class LinkCheckerTest {
 
 		Assert.assertEquals(1, fetcher.getFetchCount(URI.create("http://anotherhost/")));
 		Assert.assertEquals(1, fetcher.getFetchCount(URI.create("http://anotherhost/somelink")));
+
+		// Broken links keep their referers, working ones do not.
+		Assert.assertEquals(
+			Set.of(URI.create("http://localhost:8080/xyz/1"), URI.create("http://localhost:8080/xyz/2")),
+			new HashSet<>(status.reverseLinks.get(URI.create("http://anotherhost/")))
+		);
+		Assert.assertEquals(Set.of(URI.create("http://localhost:8080/xyz/2")), new HashSet<>(status.reverseLinks.get(URI.create("http://anotherhost/somelink"))));
+		Assert.assertFalse(status.reverseLinks.containsKey(URI.create("http://localhost:8080/xyz/1")));
 
 		// ---------------------------------------------------------------------------------------------------------
 		// RECHECK
@@ -305,7 +338,7 @@ public class LinkCheckerTest {
 		Assert.assertFalse(status.statuses.containsKey(URI.create("http://anotherhost/")));
 		Assert.assertFalse(status.statuses.containsKey(URI.create("http://anotherhost/somelink")));
 
-		c.run();
+		Assert.assertEquals(0, c.run());
 
 		Assert.assertEquals(1, status.invalidUrls.size());
 		Assert.assertTrue(status.invalidUrls.containsKey(URI.create("http://localhost:8080/xyz")));
@@ -344,7 +377,7 @@ public class LinkCheckerTest {
 			fetcher
 		);
 		Assert.assertEquals(1, status.urls .size());
-		c.run();
+		Assert.assertEquals(0, c.run());
 
 		Assert.assertEquals(7, status.statuses.size());
 		Assert.assertEquals(200, (int)status.statuses.get(URI.create("http://localhost:8080/")));
@@ -377,7 +410,7 @@ public class LinkCheckerTest {
 			fetcher
 		);
 		Assert.assertEquals(0, status.urls.size());
-		c.run();
+		Assert.assertEquals(0, c.run());
 
 		Assert.assertEquals(7, status.statuses.size());
 		Assert.assertEquals(200, (int)status.statuses.get(URI.create("http://localhost:8080/")));
@@ -417,16 +450,14 @@ public class LinkCheckerTest {
 			new MockFetcher(0L, logger, getStubs(urls))
 		);
 
-		c.run();
+		Assert.assertEquals(0, c.run());
 
-		status.statuses.forEach((k, v) -> {
-			System.out.println("[" + v + "] " + k);
-		});
 		Assert.assertTrue(status.statuses.keySet().containsAll(urls));
 		final Set<URI> copy = new HashSet<>(urls);
 		copy.add(URI.create("http://localhost:8080/"));
 		Assert.assertTrue(copy.containsAll(status.statuses.keySet()));
 		Assert.assertEquals(urls.size() + 1, status.statuses.size());
+		Assert.assertEquals(0, status.numPending());
 	}
 
 	private HashMap<String, Result> getStubs(Set<URI> urls) {
@@ -463,7 +494,7 @@ public class LinkCheckerTest {
 	@Test
 	public void testRunConcurrentWithRedisBackend() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException, IOException {
 		final MockRunConfig config = new MockRunConfig("--reset", "http://localhost:8080");
-		try (Redis.Managed redis = Redis.connect("localhost", 6379)) {
+		try (Redis.Managed redis = redis()) {
 			final Status status = config.createStatus(redis);
 			Set<URI> urls = new HashSet<>();
 			for (int i = 0; i < 300; i++) {
@@ -506,12 +537,182 @@ public class LinkCheckerTest {
 				)
 			);
 
-			c.run();
+			Assert.assertEquals(0, c.run());
 
-			status.statuses.forEach((k, v) -> {
-				System.out.println("[" + v + "] " + k);
-			});
 			Assert.assertEquals(1 + urls.size(), status.statuses.size());
+			Assert.assertEquals(1 + urls.size(), status.snapshotStatuses().size());
+			Assert.assertEquals(0, status.numPending());
+			// Working pages leave no referer sets behind.
+			Assert.assertEquals(0, status.reverseLinks.size());
+		}
+	}
+
+	@Test
+	public void testResumeSkipsResolvedUrls() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		MockStatus previous = new MockStatus(new MockRunConfig());
+		previous.urls.add(u("http://localhost:8080/"));
+		previous.urls.add(u("http://localhost:8080/abc"));
+		previous.statuses.put(u("http://localhost:8080/"), 200);
+
+		MockRunConfig config = new MockRunConfig("--resume", "http://localhost:8080");
+		MockStatus status = new MockStatus(config, previous);
+		MockFetcher fetcher = new MockFetcher(0L, logger, new HashMap<>() {{
+			put("http://localhost:8080/", page("http://localhost:8080/", 200, "http://localhost:8080/abc"));
+			put("http://localhost:8080/abc", page("http://localhost:8080/abc", 200, "http://localhost:8080/", "http://localhost:8080/new"));
+			put("http://localhost:8080/new", page("http://localhost:8080/new", 404));
+		}});
+
+		Assert.assertEquals(0, new LinkChecker(config, status, fetcher).run());
+
+		Assert.assertEquals(0, fetcher.getFetchCount(u("http://localhost:8080/")));
+		Assert.assertEquals(1, fetcher.getFetchCount(u("http://localhost:8080/abc")));
+		Assert.assertEquals(1, fetcher.getFetchCount(u("http://localhost:8080/new")));
+		Assert.assertEquals(3, status.statuses.size());
+		Assert.assertEquals(404, (int) status.statuses.get(u("http://localhost:8080/new")));
+	}
+
+	@Test
+	public void testMaxUrlsCapsTheQueue() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		final MockRunConfig config = new MockRunConfig("--reset", "--max-urls=100", "http://localhost:8080");
+		final MockStatus status = new MockStatus(config);
+
+		Set<URI> urls = new HashSet<>();
+		for (int i = 0; i < 1500; i++) {
+			urls.add(URI.create("http://localhost:8080/" + randomString()));
+		}
+		Assert.assertEquals(0, new LinkChecker(config, status, new MockFetcher(0L, logger, getStubs(urls))).run());
+
+		Assert.assertEquals(100, status.urls.size());
+		Assert.assertEquals(100, status.statuses.size());
+		Assert.assertEquals(0, status.numPending());
+	}
+
+	@Test
+	public void testMaxReferersCapsTheRefererSet() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		for (String[] args : new String[][]{{"--max-referers=5"}, {}}) {
+			String[] all = new String[args.length + 3];
+			all[0] = "--reset";
+			all[1] = "--follow-from-local";
+			all[2] = "http://localhost:8080";
+			System.arraycopy(args, 0, all, 3, args.length);
+			MockRunConfig config = new MockRunConfig(all);
+			MockStatus status = new MockStatus(config);
+			Map<String, Result> stubs = new HashMap<>();
+			Set<String> pages = new HashSet<>();
+			for (int i = 0; i < 30; i++) {
+				pages.add("http://localhost:8080/page" + i);
+			}
+			stubs.put("http://localhost:8080/", page("http://localhost:8080/", 200, pages.toArray(new String[0])));
+			for (String p : pages) {
+				stubs.put(p, page(p, 200, "http://anotherhost/dead", "http://anotherhost/alive"));
+			}
+			stubs.put("http://anotherhost/dead", page("http://anotherhost/dead", 404));
+			stubs.put("http://anotherhost/alive", page("http://anotherhost/alive", 200));
+
+			Assert.assertEquals(0, new LinkChecker(config, status, new MockFetcher(0L, logger, stubs)).run());
+
+			int expected = args.length == 0 ? RunConfig.DEFAULT_MAX_REFERERS : 5;
+			Assert.assertEquals(expected, status.reverseLinks.get(u("http://anotherhost/dead")).size());
+			Assert.assertTrue(pages.containsAll(status.reverseLinks.get(u("http://anotherhost/dead")).stream().map(URI::toString).collect(java.util.stream.Collectors.toSet())));
+			Assert.assertFalse(status.reverseLinks.containsKey(u("http://anotherhost/alive")));
+		}
+	}
+
+	@Test
+	public void testIgnoredLinksLeaveNoTrace() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		MockRunConfig config = new MockRunConfig("--reset", "--follow-from-local", "--ignore=https?://doi\\.org/.*", "http://localhost:8080");
+		MockStatus status = new MockStatus(config);
+		MockFetcher fetcher = new MockFetcher(0L, logger, new HashMap<>() {{
+			put("http://localhost:8080/", page("http://localhost:8080/", 200, "https://doi.org/10.1/x", "http://anotherhost/ok"));
+			put("http://anotherhost/ok", page("http://anotherhost/ok", 200));
+		}});
+
+		Assert.assertEquals(0, new LinkChecker(config, status, fetcher).run());
+
+		Assert.assertEquals(0, fetcher.getFetchCount(u("https://doi.org/10.1/x")));
+		Assert.assertFalse(status.urls.contains(u("https://doi.org/10.1/x")));
+		Assert.assertFalse(status.reverseLinks.containsKey(u("https://doi.org/10.1/x")));
+		Assert.assertEquals(2, status.statuses.size());
+	}
+
+	@Test
+	public void testAFetchThatDiesIsCountedAndLeavesTheUrlUnresolved() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		MockRunConfig config = new MockRunConfig("--reset", "http://localhost:8080");
+		MockStatus status = new MockStatus(config);
+		MockFetcher fetcher = new MockFetcher(0L, logger, new HashMap<>() {{
+			put("http://localhost:8080/", page("http://localhost:8080/", 200, "http://localhost:8080/boom", "http://localhost:8080/fine"));
+			put("http://localhost:8080/fine", page("http://localhost:8080/fine", 200));
+		}});
+
+		Assert.assertEquals(1, new LinkChecker(config, status, fetcher).run());
+
+		Assert.assertEquals(2, status.statuses.size());
+		Assert.assertEquals(1, status.numPending());
+		Assert.assertFalse(status.statuses.containsKey(u("http://localhost:8080/boom")));
+	}
+
+	@Test
+	public void testRedirectLocationIsRecorded() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		MockRunConfig config = new MockRunConfig("--reset", "--follow-from-local", "http://localhost:8080");
+		MockStatus status = new MockStatus(config);
+		MockFetcher fetcher = new MockFetcher(0L, logger, new HashMap<>() {{
+			put("http://localhost:8080/", page("http://localhost:8080/", 200, "http://anotherhost/old"));
+			put("http://anotherhost/old", new Result(u("http://anotherhost/old"), 301, null, null, "https://anotherhost/new"));
+		}});
+
+		Assert.assertEquals(0, new LinkChecker(config, status, fetcher).run());
+
+		Assert.assertEquals(301, (int) status.statuses.get(u("http://anotherhost/old")));
+		Assert.assertEquals("https://anotherhost/new", status.redirects.get(u("http://anotherhost/old")));
+		// A redirect is reportable, so its referers are kept.
+		Assert.assertEquals(Set.of(u("http://localhost:8080/")), new HashSet<>(status.reverseLinks.get(u("http://anotherhost/old"))));
+	}
+
+	@Test
+	public void testRedisBackendReferersAndCap() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException, IOException {
+		try (Redis.Managed redis = redis()) {
+			MockRunConfig config = new MockRunConfig("--reset", "--report", "--follow-from-local", "--max-referers=3", "--redis-prefix=linkchecker-test", "http://localhost:8080");
+			// A leftover of the SerializedMappedSet layout must go on reset.
+			redis.call("SADD", "linkchecker-test.reverseLinks_keys", "http://stale/");
+			redis.call("SADD", "linkchecker-test.reverseLinks:http://stale/", "http://localhost:8080/");
+			Status status = config.createStatus(redis);
+			Assert.assertEquals(0L, (long) redis.call("EXISTS", "linkchecker-test.reverseLinks_keys"));
+			Assert.assertEquals(0L, (long) redis.call("EXISTS", "linkchecker-test.reverseLinks:http://stale/"));
+
+			Map<String, Result> stubs = new HashMap<>();
+			String[] pages = new String[10];
+			for (int i = 0; i < pages.length; i++) {
+				pages[i] = "http://localhost:8080/page" + i;
+				stubs.put(pages[i], page(pages[i], 200, "http://anotherhost/dead", "http://anotherhost/alive", "http://anotherhost/old"));
+			}
+			stubs.put("http://localhost:8080/", page("http://localhost:8080/", 200, pages));
+			stubs.put("http://anotherhost/dead", page("http://anotherhost/dead", 404));
+			stubs.put("http://anotherhost/alive", page("http://anotherhost/alive", 200));
+			stubs.put("http://anotherhost/old", new Result(u("http://anotherhost/old"), 302, null, null, "http://anotherhost/alive"));
+
+			LinkChecker c = new LinkChecker(config, status, new MockFetcher(0L, logger, stubs));
+			Assert.assertEquals(0, c.run());
+
+			Assert.assertEquals(14, status.statuses.size());
+			Assert.assertEquals("404", new String((byte[]) redis.call("HGET", "linkchecker-test.statuses", "http://anotherhost/dead")));
+			Assert.assertEquals(3, status.reverseLinks.get(u("http://anotherhost/dead")).size());
+			Assert.assertEquals(3, status.reverseLinks.get(u("http://anotherhost/old")).size());
+			Assert.assertFalse(status.reverseLinks.containsKey(u("http://anotherhost/alive")));
+			Assert.assertFalse(status.reverseLinks.containsKey(u("http://localhost:8080/page1")));
+			Assert.assertEquals(Set.of(u("http://anotherhost/dead"), u("http://anotherhost/old")), status.reverseLinks.keySet());
+			Assert.assertEquals("http://anotherhost/alive", status.redirects.get(u("http://anotherhost/old")));
+
+			config.report(redis, c);
+			Assert.assertEquals("404", new String((byte[]) redis.call("HGET", "linkchecker-test.report.statuses", "http://anotherhost/dead")));
+			Assert.assertEquals("302", new String((byte[]) redis.call("HGET", "linkchecker-test.report.statuses", "http://anotherhost/old")));
+			Assert.assertNull(redis.call("HGET", "linkchecker-test.report.statuses", "http://anotherhost/alive"));
+			Assert.assertEquals(3, new String((byte[]) redis.call("HGET", "linkchecker-test.report.referers", "http://anotherhost/dead")).split("\n").length);
+
+			for (String key : new String[]{"statuses", "urls", "redirects", "report.statuses", "report.referers", "report.invalid"}) {
+				redis.call("DEL", "linkchecker-test." + key);
+			}
+			status.reverseLinks.clear();
+			status.invalidUrls.clear();
 		}
 	}
 
