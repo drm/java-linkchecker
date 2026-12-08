@@ -30,6 +30,8 @@ public class RunConfigTest {
 		Assert.assertEquals(0, r.getRedisDb());
 		Assert.assertEquals("nl.melp.linkchecker.LinkChecker", r.getRedisPrefix());
 		Assert.assertEquals("nl.melp.linkchecker.LinkChecker.statuses", r.prefixKeyName("statuses"));
+		Assert.assertEquals(Fetcher.DEFAULT_USER_AGENT, r.getUserAgent());
+		Assert.assertEquals(0, r.getRecheckDelay());
 	}
 
 	@Test
@@ -64,5 +66,12 @@ public class RunConfigTest {
 		Assert.assertTrue(fromLocal.shouldFollowLinks(page, URI.create("https://example.org/")));
 		Assert.assertFalse(fromLocal.shouldFollowLinks(URI.create("https://example.org/"), URI.create("https://example.org/deeper")));
 		Assert.assertFalse(fromLocal.shouldExtractLinks(URI.create("https://example.org/")));
+	}
+
+	@Test
+	public void testUserAgentAndRecheckDelay() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException {
+		RunConfig r = new RunConfig(logger, "--user-agent=ExampleChecker/1.0 (+https://example.org/; ops@example.org, weekly)", "--recheck-delay=300", "http://localhost:8080");
+		Assert.assertEquals("ExampleChecker/1.0 (+https://example.org/; ops@example.org, weekly)", r.getUserAgent());
+		Assert.assertEquals(300, r.getRecheckDelay());
 	}
 }

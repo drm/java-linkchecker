@@ -24,6 +24,8 @@ java -cp 'lib/*:bin/*.jar' nl.melp.linkchecker.LinkChecker
     [--delay-ms=N]
     [--max-urls=N]
     [--max-referers=N]
+    [--user-agent=STRING]
+    [--recheck-delay=SECONDS]
     [--reset|--resume|--recheck]
     [--report|--report-all]
     [--follow-local|--follow-from-local|--no-follow]
@@ -43,6 +45,8 @@ java -cp 'lib/*:bin/*.jar' nl.melp.linkchecker.LinkChecker
 | `--delay-ms=N` | Sleep N ms before every request (default 0). |
 | `--max-urls=N` | Stop queueing new URLs once N are queued, which bounds the crawl of a site with an unbounded URL space (default: no limit). The run logs a warning when the cap is hit. |
 | `--max-referers=N` | Keep at most N referring pages per link (default 20). Referers are only kept for links that are broken, redirected or not yet checked. |
+| `--user-agent=STRING` | The `User-Agent` header of every request (default `java-linkchecker (+https://github.com/drm/java-linkchecker)`). The value is taken whole, commas included. Sites such as Wikipedia refuse a generic agent: give a name, version and contact. |
+| `--recheck-delay=SECONDS` | After the crawl, wait SECONDS and fetch every URL that failed with no response, 403, 408, 429 or 5xx once more; a URL that then answers 2xx or 3xx gets that status (and, for a local page, its links are crawled). Default 0: no re-check. |
 | `--redis-host=HOST` | Configure HOST as the Redis host. |
 | `--redis-port=PORT` | Configure PORT as the Redis port |
 | `--redis-db=N` | `SELECT` database N after connecting (default 0). |

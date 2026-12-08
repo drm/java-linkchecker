@@ -35,7 +35,7 @@ _crawl() {
 
 cd "$ROOT"
 ./build.sh >/dev/null
-java -cp 'lib/*:lib/test/*:bin:bin-test' org.junit.runner.JUnitCore nl.melp.linkchecker.LinkCheckerTest nl.melp.linkchecker.RunConfigTest nl.melp.linkchecker.URIResolverTest
+java -cp 'lib/*:lib/test/*:bin:bin-test' org.junit.runner.JUnitCore nl.melp.linkchecker.FetcherTest nl.melp.linkchecker.LinkCheckerTest nl.melp.linkchecker.RunConfigTest nl.melp.linkchecker.URIResolverTest
 
 _serve resources/sample-2/with-broken-1
 _crawl --reset "http://localhost:$PORT/" --report --follow-from-local

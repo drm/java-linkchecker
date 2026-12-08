@@ -37,6 +37,7 @@ public class RunConfig {
 	public static final int DEFAULT_MAX_REFERERS = 20;
 
 	private final Map<String, Set<String>> opts;
+	private final Map<String, String> rawOpts;
 	private final Set<String> flags;
 	private final List<String> args;
 	private final Set<String> localHosts = new HashSet<>();
@@ -49,6 +50,7 @@ public class RunConfig {
 		this.logger = logger;
 
 		this.opts = new HashMap<>();
+		this.rawOpts = new HashMap<>();
 		this.flags = new HashSet<>();
 		this.args = new LinkedList<>();
 
@@ -57,6 +59,7 @@ public class RunConfig {
 				int eq = s.indexOf('=');
 				if (eq >= 0) {
 					String optName = s.substring(2, eq);
+					rawOpts.put(optName, s.substring(eq + 1));
 					String[] values = s.substring(eq + 1).split(",");
 					opts.computeIfAbsent(optName, k -> new LinkedHashSet<>()).addAll(Arrays.asList(values));
 				} else {
@@ -178,6 +181,16 @@ public class RunConfig {
 
 	public int getMaxReferers() {
 		return intOpt("max-referers", DEFAULT_MAX_REFERERS);
+	}
+
+	/** The whole value, commas included. */
+	public String getUserAgent() {
+		return rawOpts.getOrDefault("user-agent", Fetcher.DEFAULT_USER_AGENT);
+	}
+
+	/** Seconds to wait after the crawl before fetching the failed URLs once more; 0 means no re-check. */
+	public int getRecheckDelay() {
+		return intOpt("recheck-delay", 0);
 	}
 
 	public boolean isIgnoreSslErrors() {

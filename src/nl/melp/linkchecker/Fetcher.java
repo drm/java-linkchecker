@@ -16,7 +16,7 @@ import java.util.Set;
 
 public class Fetcher {
 	private static final int timeout = 30;
-	public static final String USER_AGENT = "java-linkchecker (+https://github.com/drm/java-linkchecker)";
+	public static final String DEFAULT_USER_AGENT = "java-linkchecker (+https://github.com/drm/java-linkchecker)";
 
 	private static final RequestConfig requestConfig = RequestConfig.custom()
 		.setConnectTimeout(timeout * 1000)
@@ -80,7 +80,7 @@ public class Fetcher {
 	public Result fetch(CloseableHttpClient httpClient, URI url) {
 		var request = new HttpGet(url);
 		request.setConfig(requestConfig);
-		request.setHeader("User-Agent", USER_AGENT);
+		request.setHeader("User-Agent", config.getUserAgent());
 		try (CloseableHttpResponse response = httpClient.execute(request)) {
 			int statusCode = response.getStatusLine().getStatusCode();
 

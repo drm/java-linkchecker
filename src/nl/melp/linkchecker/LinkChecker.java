@@ -31,6 +31,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 public class LinkChecker {
 	private static final Logger logger = LoggerFactory.getLogger(LinkChecker.class);
@@ -67,38 +68,35 @@ public class LinkChecker {
 	}
 
 	/**
-	 * Crawls until the queue is drained. Returns the number of fetches that died with an unexpected exception;
-	 * their URLs are left without a status.
+	 * Crawls until the queue is drained, then, with --recheck-delay, fetches the failed URLs once more. Returns
+	 * the number of fetches that died with an unexpected exception; their URLs are left without a status.
 	 */
 	public int run() throws InterruptedException {
 		loggerService.scheduleAtFixedRate(logMonitor::log, 0, 5, TimeUnit.SECONDS);
 
+		crawl(config.hasFlag("resume"));
+		if (config.getRecheckDelay() > 0) {
+			recheck(config.getRecheckDelay());
+			if (status.numPending() > 0) {
+				// A page that recovered may have linked to URLs not seen before.
+				crawl(true);
+			}
+		}
+
+		executor.shutdown();
+		loggerService.shutdown();
+		return failures.get();
+	}
+
+	private void crawl(boolean skipResolved) throws InterruptedException {
 		Semaphore inFlight = new Semaphore(config.getNumThreads());
 		List<Future<?>> pending = new ArrayList<>();
-		boolean skipResolved = config.hasFlag("resume");
 		int i = 0;
 		int size = status.urls.size();
 		for (final URI url : status.urls) {
 			i++;
 			if (!(skipResolved && status.statuses.containsKey(url))) {
-				inFlight.acquire();
-				pending.add(executor.submit(() -> {
-					try {
-						if (this.config.getDelayMs() > 0) {
-							Thread.sleep(this.config.getDelayMs());
-						}
-						logger.trace("OPENING " + url);
-						status.add(fetcher.fetch(httpClient, url));
-					} catch (IllegalArgumentException e) {
-						logger.warn(String.format("Error opening url %s (%s: %s); referred to by (at least) %s", url, e.getClass().getCanonicalName(), e.getMessage(), new HashSet<>(status.reverseLinks.get(url))));
-						status.add(new Result(url, 0, null, null));
-					} catch (InterruptedException e) {
-						Thread.currentThread().interrupt();
-						status.add(new Result(url, 0, null, null));
-					} finally {
-						inFlight.release();
-					}
-				}));
+				submit(inFlight, pending, url, status::add);
 			}
 
 			if (i >= size) {
@@ -112,10 +110,59 @@ public class LinkChecker {
 			}
 		}
 		await(pending, true);
+	}
 
-		executor.shutdown();
-		loggerService.shutdown();
-		return failures.get();
+	/** Fetches every URL that failed in a way that may pass later, and keeps the new status of those that pass. */
+	private void recheck(int delaySeconds) throws InterruptedException {
+		List<URI> failed = new ArrayList<>();
+		status.snapshotStatuses().forEach((url, code) -> {
+			if (isRecheckable(code)) {
+				failed.add(url);
+			}
+		});
+		if (failed.isEmpty()) {
+			return;
+		}
+		logger.info("Rechecking {} failed urls in {} seconds", failed.size(), delaySeconds);
+		Thread.sleep(delaySeconds * 1000L);
+
+		Semaphore inFlight = new Semaphore(config.getNumThreads());
+		List<Future<?>> pending = new ArrayList<>();
+		AtomicInteger recovered = new AtomicInteger(0);
+		for (URI url : failed) {
+			submit(inFlight, pending, url, result -> {
+				if (!isErrorStatus(result.getStatusCode())) {
+					recovered.incrementAndGet();
+					status.add(result);
+				}
+			});
+			if (pending.size() >= 2 * config.getNumThreads()) {
+				await(pending, false);
+			}
+		}
+		await(pending, true);
+		logger.info("Recheck: {} of {} failed urls passed", recovered.get(), failed.size());
+	}
+
+	private void submit(Semaphore inFlight, List<Future<?>> pending, URI url, Consumer<Result> record) throws InterruptedException {
+		inFlight.acquire();
+		pending.add(executor.submit(() -> {
+			try {
+				if (this.config.getDelayMs() > 0) {
+					Thread.sleep(this.config.getDelayMs());
+				}
+				logger.trace("OPENING " + url);
+				record.accept(fetcher.fetch(httpClient, url));
+			} catch (IllegalArgumentException e) {
+				logger.warn(String.format("Error opening url %s (%s: %s); referred to by (at least) %s", url, e.getClass().getCanonicalName(), e.getMessage(), new HashSet<>(status.reverseLinks.get(url))));
+				record.accept(new Result(url, 0, null, null));
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				record.accept(new Result(url, 0, null, null));
+			} finally {
+				inFlight.release();
+			}
+		}));
 	}
 
 	private void await(List<Future<?>> pending, boolean all) throws InterruptedException {
@@ -178,6 +225,11 @@ public class LinkChecker {
 
 	public static boolean isRedirectStatus(int v) {
 		return v >= 300 && v < 400;
+	}
+
+	/** No response, 403, 408, 429 and 5xx: the failures that a later request may not get. */
+	public static boolean isRecheckable(int v) {
+		return v <= 0 || v == 403 || v == 408 || v == 429 || v >= 500;
 	}
 
 	public static boolean isReportable(int v) {

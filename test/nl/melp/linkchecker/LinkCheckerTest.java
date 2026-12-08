@@ -716,6 +716,94 @@ public class LinkCheckerTest {
 		}
 	}
 
+	/** A fetcher that answers a URL from {@code later} from its second fetch on. */
+	private static MockFetcher changing(Map<String, Result> first, Map<String, Result> later) {
+		return new MockFetcher(0L, logger, first) {
+			@Override
+			public Result fetch(CloseableHttpClient httpClient, URI url) {
+				Result result = super.fetch(httpClient, url);
+				return getFetchCount(url) > 1 && later.containsKey(url.toString()) ? later.get(url.toString()) : result;
+			}
+		};
+	}
+
+	@Test
+	public void testRecheckKeepsTheStatusOfFailuresThatPass() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		MockRunConfig config = new MockRunConfig("--reset", "--follow-from-local", "--recheck-delay=1", "http://localhost:8080");
+		MockStatus status = new MockStatus(config);
+		MockFetcher fetcher = changing(
+			new HashMap<>() {{
+				put("http://localhost:8080/", page("http://localhost:8080/", 200,
+					"http://anotherhost/blocked", "http://anotherhost/throttled", "http://anotherhost/down", "http://anotherhost/gone"));
+				put("http://anotherhost/blocked", page("http://anotherhost/blocked", 403));
+				put("http://anotherhost/throttled", page("http://anotherhost/throttled", 429));
+				put("http://anotherhost/down", page("http://anotherhost/down", 0));
+				put("http://anotherhost/gone", page("http://anotherhost/gone", 404));
+			}},
+			new HashMap<>() {{
+				put("http://anotherhost/blocked", page("http://anotherhost/blocked", 200));
+				put("http://anotherhost/down", page("http://anotherhost/down", 503));
+			}}
+		);
+
+		Assert.assertEquals(0, new LinkChecker(config, status, fetcher).run());
+
+		Assert.assertEquals(200, (int) status.statuses.get(u("http://anotherhost/blocked")));
+		Assert.assertFalse(status.reverseLinks.containsKey(u("http://anotherhost/blocked")));
+		Assert.assertEquals(429, (int) status.statuses.get(u("http://anotherhost/throttled")));
+		Assert.assertEquals(0, (int) status.statuses.get(u("http://anotherhost/down")));
+		Assert.assertEquals(Set.of(u("http://localhost:8080/")), status.reverseLinks.get(u("http://anotherhost/down")));
+		Assert.assertEquals(404, (int) status.statuses.get(u("http://anotherhost/gone")));
+		Assert.assertEquals(2, fetcher.getFetchCount(u("http://anotherhost/blocked")));
+		Assert.assertEquals(2, fetcher.getFetchCount(u("http://anotherhost/throttled")));
+		Assert.assertEquals(2, fetcher.getFetchCount(u("http://anotherhost/down")));
+		Assert.assertEquals(1, fetcher.getFetchCount(u("http://anotherhost/gone")));
+		Assert.assertEquals(1, fetcher.getFetchCount(u("http://localhost:8080/")));
+	}
+
+	@Test
+	public void testRecheckCrawlsTheLinksOfALocalPageThatPasses() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		MockRunConfig config = new MockRunConfig("--reset", "--recheck-delay=1", "http://localhost:8080");
+		MockStatus status = new MockStatus(config);
+		MockFetcher fetcher = changing(
+			new HashMap<>() {{
+				put("http://localhost:8080/", page("http://localhost:8080/", 200, "http://localhost:8080/a"));
+				put("http://localhost:8080/a", page("http://localhost:8080/a", 502));
+				put("http://localhost:8080/b", page("http://localhost:8080/b", 200));
+			}},
+			new HashMap<>() {{
+				put("http://localhost:8080/a", page("http://localhost:8080/a", 200, "http://localhost:8080/", "http://localhost:8080/b"));
+			}}
+		);
+
+		Assert.assertEquals(0, new LinkChecker(config, status, fetcher).run());
+
+		Assert.assertEquals(200, (int) status.statuses.get(u("http://localhost:8080/a")));
+		Assert.assertEquals(200, (int) status.statuses.get(u("http://localhost:8080/b")));
+		Assert.assertEquals(1, fetcher.getFetchCount(u("http://localhost:8080/")));
+		Assert.assertEquals(0, status.numPending());
+	}
+
+	@Test
+	public void testNoRecheckByDefault() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		MockRunConfig config = new MockRunConfig("--reset", "--follow-from-local", "http://localhost:8080");
+		MockStatus status = new MockStatus(config);
+		MockFetcher fetcher = changing(
+			new HashMap<>() {{
+				put("http://localhost:8080/", page("http://localhost:8080/", 200, "http://anotherhost/blocked"));
+				put("http://anotherhost/blocked", page("http://anotherhost/blocked", 403));
+			}},
+			new HashMap<>() {{
+				put("http://anotherhost/blocked", page("http://anotherhost/blocked", 200));
+			}}
+		);
+
+		Assert.assertEquals(0, new LinkChecker(config, status, fetcher).run());
+
+		Assert.assertEquals(403, (int) status.statuses.get(u("http://anotherhost/blocked")));
+		Assert.assertEquals(1, fetcher.getFetchCount(u("http://anotherhost/blocked")));
+	}
+
 	private static final Random random = new Random();
 	private String randomString() {
 		int leftLimit = 97; // letter 'a'
