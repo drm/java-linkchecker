@@ -41,6 +41,9 @@ public class URIResolver {
 			// According to the RFC, and empty link resolves to the top of the current document;
 			// see https://stackoverflow.com/questions/5637969/is-an-empty-href-valid
 			uri = context;
+		} else if (linkedUrl.startsWith("?")) {
+			// java.net.URI resolves a query-only reference against the directory instead of the document (JDK-4708535).
+			uri = URI.create(context.getScheme() + "://" + context.getRawAuthority() + (context.getRawPath() == null ? "" : context.getRawPath()) + linkedUrl);
 		} else {
 			try {
 				uri = context.resolve(linkedUrl);
@@ -73,6 +76,15 @@ public class URIResolver {
 		if (uri.getPath() == null) {
 			logger.trace("Not following non-path url: " + uri);
 			return null;
+		}
+		return normalize(uri);
+	}
+
+	/** One spelling per resource: dot segments resolved and an empty path spelled "/", so that http://host and http://host/ are one URL. */
+	static URI normalize(URI uri) {
+		uri = uri.normalize();
+		if (uri.getPath().isEmpty()) {
+			uri = URI.create(uri.getScheme() + "://" + uri.getRawAuthority() + "/" + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery()));
 		}
 		return uri;
 	}

@@ -4,7 +4,11 @@ import nl.melp.linkchecker.Fetcher.Result;
 import org.slf4j.Logger;
 
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -14,16 +18,22 @@ public class Status {
 	public final Set<URI> urls;
 	public final Map<URI, Set<URI>> reverseLinks;
 	public final Map<URI, Set<String>> invalidUrls;
-	private final RunConfig config;
+	public final Map<URI, String> redirects;
+	protected final RunConfig config;
+	private boolean capReached = false;
 
-	public Status(Logger logger, RunConfig config, Map<URI, Integer> statuses, Set<URI> urls, Map<URI, Set<URI>> reverseLinks, Map<URI, Set<String>> invalidUrls) {
+	public Status(Logger logger, RunConfig config, Map<URI, Integer> statuses, Set<URI> urls, Map<URI, Set<URI>> reverseLinks, Map<URI, Set<String>> invalidUrls, Map<URI, String> redirects) {
 		this.config = config;
 		this.logger = logger;
 		this.statuses = statuses;
 		this.urls = urls;
 		this.reverseLinks = reverseLinks;
 		this.invalidUrls = invalidUrls;
+		this.redirects = redirects;
+	}
 
+	/** Applies --reset, --resume or --recheck to the stored state; a backend calls this once it is fully constructed. */
+	protected void init() {
 		Set<URI> startUrls = new HashSet<>();
 		if (config.hasFlag("reset")) {
 			clear();
@@ -40,8 +50,8 @@ public class Status {
 				this.urls.clear();
 
 				Set<URI> resetStatus = new HashSet<>();
-				statuses.forEach((k, v) -> {
-					if (v >= 400 || v <= 0) {
+				snapshotStatuses().forEach((k, v) -> {
+					if (LinkChecker.isErrorStatus(v)) {
 						// recheck all pages that refer to this link:
 						for (URI s : reverseLinks.get(k)) {
 							System.out.printf("Link [%d %s] <-- %s [RECHECK]%n", v, k, s);
@@ -78,9 +88,15 @@ public class Status {
 		statuses.clear();
 		reverseLinks.clear();
 		invalidUrls.clear();
+		redirects.clear();
 	}
 
-	public void report(boolean all) {
+	/** A copy of all statuses; backends override this with a bulk read. */
+	public Map<URI, Integer> snapshotStatuses() {
+		return new HashMap<>(statuses);
+	}
+
+	public void report(boolean all, Map<URI, Integer> statuses) {
 		for (Map.Entry<URI, Set<String>> entry : invalidUrls.entrySet()) {
 			System.out.printf("INVALID url ocurred at: %s - referred by following urls\n", entry.getKey());
 			for (String url : invalidUrls.get(entry.getKey())) {
@@ -89,14 +105,21 @@ public class Status {
 		}
 
 		int numErr = 0;
+		int numRedirect = 0;
 		int numSuccess = 0;
 		for (Map.Entry<URI, Integer> r : statuses.entrySet()) {
-			if (r.getValue() >= 400 || r.getValue() <= 0) {
-				System.out.printf("[%d] at %s (referred by following urls:)\n", r.getValue(), r.getKey());
+			int code = r.getValue();
+			if (LinkChecker.isReportable(code)) {
+				String location = redirects.get(r.getKey());
+				System.out.printf("[%d] at %s%s (referred by following urls:)\n", code, r.getKey(), location == null ? "" : " => " + location);
 				for (URI referredBy : reverseLinks.get(r.getKey())) {
 					System.out.printf(" + %s\n", referredBy);
 				}
-				numErr++;
+				if (LinkChecker.isErrorStatus(code)) {
+					numErr++;
+				} else {
+					numRedirect++;
+				}
 			} else {
 				if (all) {
 					System.out.printf("[OK] at %s%n", r.getKey());
@@ -105,13 +128,14 @@ public class Status {
 			}
 		}
 		System.out.printf(
-			"Success: %d, Errors: %d, Invalids: %d%n",
+			"Success: %d, Redirects: %d, Errors: %d, Invalids: %d%n",
 			numSuccess,
+			numRedirect,
 			numErr,
 			invalidUrls.size()
 		);
 
-		System.out.printf("Total number of resolved statuses: %d%n", numChecked());
+		System.out.printf("Total number of resolved statuses: %d%n", statuses.size());
 	}
 
 	public int numChecked() {
@@ -126,28 +150,95 @@ public class Status {
 		return urls.size();
 	}
 
-	public void add(Result fetched) {
-		statuses.put(fetched.getUri(), fetched.getStatusCode());
-		if (fetched.getStatusCode() > 0) {
-			invalidUrls.remove(fetched.getUri());
+	public synchronized void add(Result fetched) {
+		URI page = fetched.getUri();
+		int code = fetched.getStatusCode();
+		statuses.put(page, code);
+		if (!LinkChecker.isReportable(code)) {
+			// Only broken and redirected links are reported with their referers.
+			reverseLinks.remove(page);
+		}
+		if (fetched.getRedirectLocation() != null) {
+			redirects.put(page, fetched.getRedirectLocation());
+		}
+		if (code <= 0) {
+			return;
+		}
+		invalidUrls.remove(page);
 
-			if (fetched.getInvalidLinks() != null) {
-				for (String link : fetched.getInvalidLinks()) {
-					invalidUrls.get(fetched.getUri()).add(link);
-				}
+		if (fetched.getInvalidLinks() != null && !fetched.getInvalidLinks().isEmpty()) {
+			invalidUrls.get(page).addAll(fetched.getInvalidLinks());
+		}
+		if (fetched.getReferredLinks() == null) {
+			return;
+		}
+
+		List<URI> candidates = new ArrayList<>();
+		for (URI link : fetched.getReferredLinks()) {
+			if (link != null && config.shouldFollowLinks(page, link)) {
+				candidates.add(link);
 			}
-			if (fetched.getReferredLinks() != null) {
-				for (URI uri : fetched.getReferredLinks()) {
-					URI context = fetched.getUri();
-					if (uri != null) {
-						if (config.shouldFollowLinks(context, uri) && !statuses.containsKey(uri)) {
-							urls.add(uri);
-						}
-						if (context != null) {
-							reverseLinks.get(uri).add(context);
-						}
-					}
-				}
+		}
+		Map<URI, Integer> known = knownStatuses(candidates);
+		List<URI> toQueue = new ArrayList<>();
+		List<URI> toRefer = new ArrayList<>();
+		for (URI link : candidates) {
+			Integer status = known.get(link);
+			if (status != null && !LinkChecker.isReportable(status)) {
+				continue;
+			}
+			if (status == null) {
+				toQueue.add(link);
+			}
+			toRefer.add(link);
+		}
+		queue(toQueue);
+		addReferers(page, toRefer);
+	}
+
+	protected Map<URI, Integer> knownStatuses(Collection<URI> links) {
+		Map<URI, Integer> known = new HashMap<>();
+		for (URI link : links) {
+			Integer status = statuses.get(link);
+			if (status != null) {
+				known.put(link, status);
+			}
+		}
+		return known;
+	}
+
+	/** Returns how many were dropped because of --max-urls. */
+	protected int queue(List<URI> links) {
+		if (links.isEmpty()) {
+			return 0;
+		}
+		int room = room(urls.size());
+		int i = 0;
+		for (; i < links.size() && i < room; i++) {
+			urls.add(links.get(i));
+		}
+		return links.size() - i;
+	}
+
+	protected int room(int queued) {
+		int max = config.getMaxUrls();
+		if (max <= 0) {
+			return Integer.MAX_VALUE;
+		}
+		int room = Math.max(0, max - queued);
+		if (room == 0 && !capReached) {
+			capReached = true;
+			logger.warn("--max-urls=" + max + " reached; further links are not queued");
+		}
+		return room;
+	}
+
+	protected void addReferers(URI page, List<URI> links) {
+		int max = config.getMaxReferers();
+		for (URI link : links) {
+			Set<URI> referers = reverseLinks.get(link);
+			if (referers.size() < max) {
+				referers.add(page);
 			}
 		}
 	}

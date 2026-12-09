@@ -22,9 +22,9 @@ import java.security.KeyManagementException;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -32,7 +32,12 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public class RunConfig {
+	public static final String DEFAULT_REDIS_PREFIX = "nl.melp.linkchecker.LinkChecker";
+	public static final int DEFAULT_THREADS = 40;
+	public static final int DEFAULT_MAX_REFERERS = 20;
+
 	private final Map<String, Set<String>> opts;
+	private final Map<String, String> rawOpts;
 	private final Set<String> flags;
 	private final List<String> args;
 	private final Set<String> localHosts = new HashSet<>();
@@ -44,31 +49,29 @@ public class RunConfig {
 	public RunConfig(Logger logger, String... rawArgs) throws KeyStoreException, NoSuchAlgorithmException, KeyManagementException {
 		this.logger = logger;
 
-		// Crude argument parsing
 		this.opts = new HashMap<>();
+		this.rawOpts = new HashMap<>();
 		this.flags = new HashSet<>();
 		this.args = new LinkedList<>();
 
-		Arrays.asList(rawArgs).forEach((s) -> {
+		for (String s : rawArgs) {
 			if (s.startsWith("--")) {
-				if (s.contains("=")) {
-					String[] split = s.split("=");
-					String optName = split[0].substring(2);
-					String[] values = split[1].split(",");
-					if (!opts.containsKey(optName)) {
-						opts.put(optName, new HashSet<>());
-					}
-					opts.get(optName).addAll(Arrays.asList(values));
+				int eq = s.indexOf('=');
+				if (eq >= 0) {
+					String optName = s.substring(2, eq);
+					rawOpts.put(optName, s.substring(eq + 1));
+					String[] values = s.substring(eq + 1).split(",");
+					opts.computeIfAbsent(optName, k -> new LinkedHashSet<>()).addAll(Arrays.asList(values));
 				} else {
 					flags.add(s.substring(2));
 				}
 			} else {
 				args.add(s);
 			}
-		});
+		}
 
-		redisHost = opts.getOrDefault("redis-host", Collections.emptySet()).stream().findFirst().orElse(System.getProperty("redis.host", "localhost"));
-		redisPort = Integer.parseInt(opts.getOrDefault("redis-port", Collections.emptySet()).stream().findFirst().orElse(System.getProperty("redis.port", "6379")));
+		redisHost = opt("redis-host", System.getProperty("redis.host", "localhost"));
+		redisPort = Integer.parseInt(opt("redis-port", System.getProperty("redis.port", "6379")));
 
 		for (String startUri : args) {
 			localHosts.add(URI.create(startUri).getHost());
@@ -86,8 +89,21 @@ public class RunConfig {
 					.build()
 			);
 		} else {
-			connectionManager = new PoolingHttpClientConnectionManager(); // default
+			connectionManager = new PoolingHttpClientConnectionManager();
 		}
+		// Every worker may be on the same host (the site being checked), so the per-route limit must admit them all.
+		connectionManager.setDefaultMaxPerRoute(getNumThreads());
+		connectionManager.setMaxTotal(getNumThreads());
+		connectionManager.setValidateAfterInactivity(1000);
+	}
+
+	private String opt(String name, String defaultValue) {
+		Set<String> values = opts.get(name);
+		return values == null || values.isEmpty() ? defaultValue : values.iterator().next();
+	}
+
+	private int intOpt(String name, int defaultValue) {
+		return Integer.parseInt(opt(name, Integer.toString(defaultValue)));
 	}
 
 	public List<String> getArgs() {
@@ -104,6 +120,18 @@ public class RunConfig {
 
 	public int getRedisPort() {
 		return redisPort;
+	}
+
+	public int getRedisDb() {
+		return intOpt("redis-db", 0);
+	}
+
+	public String getRedisPrefix() {
+		return opt("redis-prefix", DEFAULT_REDIS_PREFIX);
+	}
+
+	public String prefixKeyName(String s) {
+		return getRedisPrefix() + "." + s;
 	}
 
 	public boolean shouldFollowLinks(URI context, URI url) {
@@ -139,72 +167,88 @@ public class RunConfig {
 	}
 
 	public int getNumThreads() {
-		return opts.containsKey("threads") ? Integer.parseInt(opts.get("threads").stream().findFirst().orElse("40")) : 40;
+		return intOpt("threads", DEFAULT_THREADS);
 	}
 
 	public int getDelayMs() {
-		return opts.containsKey("delay-ms") ? Integer.parseInt(opts.get("delay-ms").stream().findFirst().orElse("0")) : 0;
+		return intOpt("delay-ms", 0);
+	}
+
+	/** 0 means unlimited. */
+	public int getMaxUrls() {
+		return intOpt("max-urls", 0);
+	}
+
+	public int getMaxReferers() {
+		return intOpt("max-referers", DEFAULT_MAX_REFERERS);
+	}
+
+	/** The whole value, commas included. */
+	public String getUserAgent() {
+		return rawOpts.getOrDefault("user-agent", Fetcher.DEFAULT_USER_AGENT);
+	}
+
+	/** Seconds to wait after the crawl before fetching the failed URLs once more; 0 means no re-check. */
+	public int getRecheckDelay() {
+		return intOpt("recheck-delay", 0);
 	}
 
 	public boolean isIgnoreSslErrors() {
 		return hasFlag("ignore-ssl-errors");
 	}
 
+	public boolean shouldReportAll() {
+		return hasFlag("report-all");
+	}
+
 	public Status createStatus(Redis redis) {
-		return new nl.melp.linkchecker.backend.Redis(
-			redis,
-			logger,
-			this
-		);
+		return new nl.melp.linkchecker.backend.Redis(redis, logger, this);
 	}
 
 	public Redis.Managed connect() throws IOException {
-		return Redis.connect(getRedisHost(), getRedisPort());
+		Redis.Managed redis = Redis.connect(getRedisHost(), getRedisPort());
+		if (getRedisDb() != 0) {
+			redis.call("SELECT", Integer.toString(getRedisDb()));
+		}
+		return redis;
 	}
 
 	public void report(Redis redis, LinkChecker linkchecker) {
-		if (hasFlag("report")) {
-			ISerializer<String> stringSerializer = Serializers.of(String.class);
-
-			//noinspection MismatchedQueryAndUpdateOfCollection
-			SerializedHashMap<String, String> report = new SerializedHashMap<>(
-				stringSerializer,
-				stringSerializer,
-				redis, LinkChecker.class.getCanonicalName() + ".report.statuses");
-
-			//noinspection MismatchedQueryAndUpdateOfCollection
-			SerializedHashMap<String, String> refers = new SerializedHashMap<>(
-				stringSerializer,
-				stringSerializer,
-				redis, LinkChecker.class.getCanonicalName() + ".report.referers");
-
-			logger.info("Building report for " + linkchecker.status.statuses.size() + " keys and " + linkchecker.status.invalidUrls.size() + " invalids");
-			report.clear();
-			refers.clear();
-
-			linkchecker.status.statuses.forEach((k, v) -> {
-				if (hasFlag("report-all") || LinkChecker.isErrorStatus(v)) {
-					report.put(k.toString(), Integer.toString(v));
-					refers.put(k.toString(), linkchecker.status.reverseLinks.get(k).stream().map(URI::toString).collect(Collectors.joining("\n")));
-				}
-			});
-			Map<String, Set<URI>> inverse = new HashMap<>();
-
-			linkchecker.status.invalidUrls.forEach((uri, links) -> {
-				for (String link : links) {
-					if (!inverse.containsKey(link)) {
-						inverse.put(link, new HashSet<>());
-					}
-					inverse.get(link).add(uri);
-				}
-			});
-			inverse.forEach((s, uri) -> {
-				report.put(s, "0");
-				refers.put(s, uri.stream().map(URI::toString).collect(Collectors.joining("\n")));
-			});
-
-			linkchecker.status.report(hasFlag("report-all"));
+		if (!hasFlag("report")) {
+			return;
 		}
+		ISerializer<String> stringSerializer = Serializers.of(String.class);
+		Map<String, String> report = new SerializedHashMap<>(stringSerializer, stringSerializer, redis, prefixKeyName("report.statuses"));
+		Map<String, String> refers = new SerializedHashMap<>(stringSerializer, stringSerializer, redis, prefixKeyName("report.referers"));
+		Map<String, String> invalid = new SerializedHashMap<>(stringSerializer, stringSerializer, redis, prefixKeyName("report.invalid"));
+
+		Status status = linkchecker.status;
+		Map<URI, Integer> statuses = status.snapshotStatuses();
+		logger.info("Building report for " + statuses.size() + " keys and " + status.invalidUrls.size() + " invalids");
+		report.clear();
+		refers.clear();
+		invalid.clear();
+
+		statuses.forEach((k, v) -> {
+			if (shouldReportAll() || LinkChecker.isReportable(v)) {
+				report.put(k.toString(), Integer.toString(v));
+				refers.put(k.toString(), status.reverseLinks.get(k).stream().map(URI::toString).collect(Collectors.joining("\n")));
+			}
+		});
+		Map<String, Set<URI>> inverse = new HashMap<>();
+
+		status.invalidUrls.forEach((uri, links) -> {
+			invalid.put(uri.toString(), String.join("\n", links));
+			for (String link : links) {
+				inverse.computeIfAbsent(link, l -> new HashSet<>()).add(uri);
+			}
+		});
+		inverse.forEach((s, uri) -> {
+			report.put(s, "0");
+			refers.put(s, uri.stream().map(URI::toString).collect(Collectors.joining("\n")));
+		});
+
+		status.report(shouldReportAll(), statuses);
 	}
 
 	public CloseableHttpClient createHttpClient() {

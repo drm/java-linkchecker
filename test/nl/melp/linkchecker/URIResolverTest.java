@@ -27,11 +27,19 @@ public class URIResolverTest {
 			Assert.assertEquals(URI.create(prefix + "/foo.html"), resolver.resolveUri(URI.create(prefix + "/bar.html"), "foo.html#asdf"));
 			Assert.assertEquals(URI.create(prefix + "/bar.html"), resolver.resolveUri(URI.create(prefix + "/foo"), "bar.html"));
 			if (prefix.startsWith("https:")) {
-				Assert.assertEquals(URI.create("https://example.org"), resolver.resolveUri(URI.create(prefix + "/foo"), "//example.org"));
+				Assert.assertEquals(URI.create("https://example.org/"), resolver.resolveUri(URI.create(prefix + "/foo"), "//example.org"));
 			} else {
-				Assert.assertEquals(URI.create("http://example.org"), resolver.resolveUri(URI.create(prefix + "/foo"), "//example.org"));
+				Assert.assertEquals(URI.create("http://example.org/"), resolver.resolveUri(URI.create(prefix + "/foo"), "//example.org"));
 			}
-			Assert.assertEquals(URI.create("http://example.org"), resolver.resolveUri(URI.create(prefix + "/foo"), "http://example.org"));
+			Assert.assertEquals(URI.create("http://example.org/"), resolver.resolveUri(URI.create(prefix + "/foo"), "http://example.org"));
+
+			// One spelling per resource.
+			Assert.assertEquals(URI.create(prefix + "/list?page=2"), resolver.resolveUri(URI.create(prefix + "/list"), "?page=2"));
+			Assert.assertEquals(URI.create(prefix + "/list?page=2"), resolver.resolveUri(URI.create(prefix + "/list?page=1"), "?page=2"));
+			Assert.assertEquals(URI.create(prefix + "/b"), resolver.resolveUri(URI.create(prefix + "/"), "/a/../b"));
+			Assert.assertEquals(URI.create(prefix + "/a/b"), resolver.resolveUri(URI.create(prefix + "/a/"), "./b"));
+			Assert.assertEquals(URI.create("http://example.org/?x=1"), resolver.resolveUri(URI.create(prefix + "/foo"), "http://example.org?x=1"));
+			Assert.assertEquals(URI.create("http://example.org/a%20b"), resolver.resolveUri(URI.create(prefix + "/foo"), "http://example.org/a%20b"));
 		}
 
 		String[] unresolvable = new String[]{"mailto:foo"};

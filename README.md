@@ -18,7 +18,14 @@ The project was used successfully on websites with up to 300K links.
 java -cp 'lib/*:bin/*.jar' nl.melp.linkchecker.LinkChecker
     [--redis-host=HOST]
     [--redis-port=PORT]
+    [--redis-db=N]
+    [--redis-prefix=PREFIX]
     [--threads=N]
+    [--delay-ms=N]
+    [--max-urls=N]
+    [--max-referers=N]
+    [--user-agent=STRING]
+    [--recheck-delay=SECONDS]
     [--reset|--resume|--recheck]
     [--report|--report-all]
     [--follow-local|--follow-from-local|--no-follow]
@@ -34,9 +41,16 @@ java -cp 'lib/*:bin/*.jar' nl.melp.linkchecker.LinkChecker
 
 | Flag | Description |
 | ------------- | ------------- |
-| `--threads=N`  | Configure number of threads to use. There will be running 1 master thread, 1 logger thread and N worker threads. |
+| `--threads=N`  | Configure number of threads to use. There will be running 1 master thread, 1 logger thread and N worker threads (default 40). |
+| `--delay-ms=N` | Sleep N ms before every request (default 0). |
+| `--max-urls=N` | Stop queueing new URLs once N are queued, which bounds the crawl of a site with an unbounded URL space (default: no limit). The run logs a warning when the cap is hit. |
+| `--max-referers=N` | Keep at most N referring pages per link (default 20). Referers are only kept for links that are broken, redirected or not yet checked. |
+| `--user-agent=STRING` | The `User-Agent` header of every request (default `java-linkchecker (+https://github.com/drm/java-linkchecker)`). The value is taken whole, commas included. Sites such as Wikipedia refuse a generic agent: give a name, version and contact. |
+| `--recheck-delay=SECONDS` | After the crawl, wait SECONDS and fetch every URL that failed with no response, 403, 408, 429 or 5xx once more; a URL that then answers 2xx or 3xx gets that status (and, for a local page, its links are crawled). Default 0: no re-check. |
 | `--redis-host=HOST` | Configure HOST as the Redis host. |
 | `--redis-port=PORT` | Configure PORT as the Redis port |
+| `--redis-db=N` | `SELECT` database N after connecting (default 0). |
+| `--redis-prefix=PREFIX` | Prefix of every key the checker writes (default `nl.melp.linkchecker.LinkChecker`). |
 | `--follow-local` | Only local links to that local* domain are followed |
 | `--follow-from-local` | Only follow links that are mentioned on the local* domain. This means that the link checker only spans over multiple hosts *once*. |
 | `--no-follow` | No links are followed. This is typically useful in combination with the `--recheck` flag |
@@ -45,7 +59,31 @@ java -cp 'lib/*:bin/*.jar' nl.melp.linkchecker.LinkChecker
 | `--reset` | Start with a clean slate |
 | `--resume` | Resume a previously stopped session. |
 | `--report` | When done, write a report to stdout and to reporting keys in Redis. |
-| `--report-all` | Also report working links. By default, only error statuses are reported |
+| `--report-all` | Also report working links. By default, only errors (status 0 or >= 400) and redirects (3xx) are reported |
+| `--ignore-ssl-errors` | Accept any certificate. |
+
+### Exit codes
+
+0 when every queued URL got a status. 3 when a fetch died with an unexpected exception or URLs were left
+without a status, so that a caller does not mistake a partial crawl for a clean one; the report is still
+written. A JVM that runs out of memory should be started with `-XX:+ExitOnOutOfMemoryError`, since a
+worker thread that dies of it cannot record anything.
+
+## Redis keys
+
+Everything lives under the prefix (`P` below, `--redis-prefix`):
+
+| Key | Type | Content |
+| --- | --- | --- |
+| `P.urls` | zset | every queued URL, in discovery order |
+| `P.statuses` | hash | URL => HTTP status as a decimal string; 0 for a connection failure |
+| `P.redirects` | hash | URL => the absolute `Location` of a 3xx response |
+| `P.reverseLinks:<url>` | set | the pages linking to `<url>`, kept only while `<url>` is unchecked, broken or redirected, and capped by `--max-referers` |
+| `P.invalidUrls:<url>` | set | the unparseable hrefs found on page `<url>` |
+| `P.timestamps` | hash | `start`/`resume` and `stop` as ISO-8601 UTC |
+| `P.report.statuses` | hash | with `--report`: URL => status of every reported link, and `0` for every invalid href |
+| `P.report.referers` | hash | with `--report`: URL => newline-joined referring pages |
+| `P.report.invalid` | hash | with `--report`: page => newline-joined invalid hrefs |
 
 *) The start URLs passed in the command line will be considered "local
 domains". This means that with the flags `--follow-from-local`, pages
