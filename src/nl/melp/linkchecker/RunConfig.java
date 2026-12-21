@@ -162,6 +162,15 @@ public class RunConfig {
 		return false;
 	}
 
+	/** On the host of a start URL. */
+	public boolean isLocal(URI url) {
+		return localHosts.contains(url.getHost());
+	}
+
+	public boolean keepsExternalReferers() {
+		return hasFlag("external-referers");
+	}
+
 	public boolean shouldExtractLinks(URI context) {
 		return !flags.contains("no-follow") && localHosts.contains(context.getHost());
 	}
@@ -221,18 +230,29 @@ public class RunConfig {
 		Map<String, String> report = new SerializedHashMap<>(stringSerializer, stringSerializer, redis, prefixKeyName("report.statuses"));
 		Map<String, String> refers = new SerializedHashMap<>(stringSerializer, stringSerializer, redis, prefixKeyName("report.referers"));
 		Map<String, String> invalid = new SerializedHashMap<>(stringSerializer, stringSerializer, redis, prefixKeyName("report.invalid"));
+		Map<String, String> reportReasons = new SerializedHashMap<>(stringSerializer, stringSerializer, redis, prefixKeyName("report.reasons"));
 
 		Status status = linkchecker.status;
 		Map<URI, Integer> statuses = status.snapshotStatuses();
 		logger.info("Building report for " + statuses.size() + " keys and " + status.invalidUrls.size() + " invalids");
+		Map<URI, String> reasons = new HashMap<>(status.reasons);
 		report.clear();
 		refers.clear();
 		invalid.clear();
+		reportReasons.clear();
 
 		statuses.forEach((k, v) -> {
 			if (shouldReportAll() || LinkChecker.isReportable(v)) {
 				report.put(k.toString(), Integer.toString(v));
 				refers.put(k.toString(), status.reverseLinks.get(k).stream().map(URI::toString).collect(Collectors.joining("\n")));
+				if (LinkChecker.isReportable(v) && reasons.containsKey(k)) {
+					reportReasons.put(k.toString(), reasons.get(k));
+				}
+			} else if (status.keepsReferers(k)) {
+				String referers = status.reverseLinks.get(k).stream().map(URI::toString).collect(Collectors.joining("\n"));
+				if (!referers.isEmpty()) {
+					refers.put(k.toString(), referers);
+				}
 			}
 		});
 		Map<String, Set<URI>> inverse = new HashMap<>();

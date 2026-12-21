@@ -84,12 +84,13 @@ public class InMemory extends Status {
 			new SetQueue<>(),
 			new MappedSet<>(),
 			new MappedSet<>(),
+			new HashMap<>(),
 			new HashMap<>()
 		);
 	}
 
-	protected InMemory(Logger logger, RunConfig config, Map<URI, Integer> statuses, Set<URI> urls, Map<URI, Set<URI>> reverseLinks, Map<URI, Set<String>> invalidUrls, Map<URI, String> redirects) {
-		super(logger, config, statuses, urls, reverseLinks, invalidUrls, redirects);
+	protected InMemory(Logger logger, RunConfig config, Map<URI, Integer> statuses, Set<URI> urls, Map<URI, Set<URI>> reverseLinks, Map<URI, Set<String>> invalidUrls, Map<URI, String> redirects, Map<URI, String> reasons) {
+		super(logger, config, statuses, urls, reverseLinks, invalidUrls, redirects, reasons);
 		init();
 	}
 }

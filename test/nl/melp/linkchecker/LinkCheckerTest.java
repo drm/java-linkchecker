@@ -50,7 +50,8 @@ public class LinkCheckerTest {
 				previousStatus.urls,
 				previousStatus.reverseLinks,
 				previousStatus.invalidUrls,
-				previousStatus.redirects
+				previousStatus.redirects,
+				previousStatus.reasons
 			);
 		}
 	}
@@ -802,6 +803,93 @@ public class LinkCheckerTest {
 
 		Assert.assertEquals(403, (int) status.statuses.get(u("http://anotherhost/blocked")));
 		Assert.assertEquals(1, fetcher.getFetchCount(u("http://anotherhost/blocked")));
+	}
+
+	@Test
+	public void testExternalReferersKeepsTheReferersOfWorkingExternalLinks() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		for (boolean keep : new boolean[]{false, true}) {
+			MockRunConfig config = keep
+				? new MockRunConfig("--reset", "--follow-from-local", "--max-referers=3", "--external-referers", "http://localhost:8080")
+				: new MockRunConfig("--reset", "--follow-from-local", "--max-referers=3", "http://localhost:8080");
+			MockStatus status = new MockStatus(config);
+			Map<String, Result> stubs = new HashMap<>();
+			String[] pages = new String[5];
+			for (int i = 0; i < pages.length; i++) {
+				pages[i] = "http://localhost:8080/page" + i;
+				stubs.put(pages[i], page(pages[i], 200, "http://anotherhost/alive", "http://localhost:8080/about"));
+			}
+			stubs.put("http://localhost:8080/", page("http://localhost:8080/", 200, pages));
+			stubs.put("http://localhost:8080/about", page("http://localhost:8080/about", 200));
+			stubs.put("http://anotherhost/alive", page("http://anotherhost/alive", 200));
+
+			Assert.assertEquals(0, new LinkChecker(config, status, new MockFetcher(0L, logger, stubs)).run());
+
+			Assert.assertEquals(keep ? 3 : 0, status.reverseLinks.get(u("http://anotherhost/alive")).size());
+			Assert.assertFalse("a working local page keeps no referers", status.reverseLinks.containsKey(u("http://localhost:8080/about")));
+		}
+	}
+
+	@Test
+	public void testReasonIsKeptWithTheStatusOfItsFetch() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException {
+		MockRunConfig config = new MockRunConfig("--reset", "--follow-from-local", "--recheck-delay=1", "http://localhost:8080");
+		MockStatus status = new MockStatus(config);
+		MockFetcher fetcher = changing(
+			new HashMap<>() {{
+				put("http://localhost:8080/", page("http://localhost:8080/", 200,
+					"https://anotherhost/expired", "https://anotherhost/challenge", "https://anotherhost/passes", "https://anotherhost/blocked"));
+				put("https://anotherhost/expired", new Result(u("https://anotherhost/expired"), 0, null, null, null, Fetcher.REASON_CERTIFICATE));
+				put("https://anotherhost/challenge", new Result(u("https://anotherhost/challenge"), 403, null, null, null, Fetcher.REASON_BOT_CHECK));
+				put("https://anotherhost/passes", new Result(u("https://anotherhost/passes"), 503, null, null, null, Fetcher.REASON_BOT_CHECK));
+				put("https://anotherhost/blocked", page("https://anotherhost/blocked", 403));
+			}},
+			new HashMap<>() {{
+				put("https://anotherhost/passes", page("https://anotherhost/passes", 200));
+			}}
+		);
+
+		Assert.assertEquals(0, new LinkChecker(config, status, fetcher).run());
+
+		Assert.assertEquals(Map.of(
+			u("https://anotherhost/expired"), Fetcher.REASON_CERTIFICATE,
+			u("https://anotherhost/challenge"), Fetcher.REASON_BOT_CHECK
+		), new HashMap<>(status.reasons));
+		Assert.assertEquals(200, (int) status.statuses.get(u("https://anotherhost/passes")));
+	}
+
+	@Test
+	public void testRedisReportWritesExternalReferersAndReasons() throws NoSuchAlgorithmException, KeyStoreException, KeyManagementException, InterruptedException, IOException {
+		try (Redis.Managed redis = redis()) {
+			MockRunConfig config = new MockRunConfig("--reset", "--report", "--follow-from-local", "--external-referers", "--redis-prefix=linkchecker-test", "http://localhost:8080");
+			Status status = config.createStatus(redis);
+			Map<String, Result> stubs = new HashMap<>();
+			stubs.put("http://localhost:8080/", page("http://localhost:8080/", 200, "http://localhost:8080/a", "http://localhost:8080/b"));
+			for (String p : new String[]{"http://localhost:8080/a", "http://localhost:8080/b"}) {
+				stubs.put(p, page(p, 200, "http://anotherhost/alive", "https://anotherhost/expired", "https://anotherhost/challenge"));
+			}
+			stubs.put("http://anotherhost/alive", page("http://anotherhost/alive", 200));
+			stubs.put("https://anotherhost/expired", new Result(u("https://anotherhost/expired"), 0, null, null, null, Fetcher.REASON_CERTIFICATE));
+			stubs.put("https://anotherhost/challenge", new Result(u("https://anotherhost/challenge"), 403, null, null, null, Fetcher.REASON_BOT_CHECK));
+
+			LinkChecker c = new LinkChecker(config, status, new MockFetcher(0L, logger, stubs));
+			Assert.assertEquals(0, c.run());
+			config.report(redis, c);
+
+			Assert.assertNull("a working link is not in the report's statuses", redis.call("HGET", "linkchecker-test.report.statuses", "http://anotherhost/alive"));
+			Assert.assertEquals(
+				Set.of("http://localhost:8080/a", "http://localhost:8080/b"),
+				Set.of(new String((byte[]) redis.call("HGET", "linkchecker-test.report.referers", "http://anotherhost/alive")).split("\n"))
+			);
+			Assert.assertNull("a working local page has no referers", redis.call("HGET", "linkchecker-test.report.referers", "http://localhost:8080/a"));
+			Assert.assertEquals("certificate", new String((byte[]) redis.call("HGET", "linkchecker-test.report.reasons", "https://anotherhost/expired")));
+			Assert.assertEquals("bot-check", new String((byte[]) redis.call("HGET", "linkchecker-test.report.reasons", "https://anotherhost/challenge")));
+			Assert.assertEquals(2L, (long) redis.call("HLEN", "linkchecker-test.report.reasons"));
+
+			for (String key : new String[]{"statuses", "urls", "redirects", "reasons", "report.statuses", "report.referers", "report.invalid", "report.reasons"}) {
+				redis.call("DEL", "linkchecker-test." + key);
+			}
+			status.reverseLinks.clear();
+			status.invalidUrls.clear();
+		}
 	}
 
 	private static final Random random = new Random();
