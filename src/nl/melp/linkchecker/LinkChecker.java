@@ -133,6 +133,7 @@ public class LinkChecker {
 			submit(inFlight, pending, url, result -> {
 				if (!isErrorStatus(result.getStatusCode())) {
 					recovered.incrementAndGet();
+					status.reasons.remove(url);
 					status.add(result);
 				}
 			});

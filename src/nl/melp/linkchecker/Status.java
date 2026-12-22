@@ -19,10 +19,11 @@ public class Status {
 	public final Map<URI, Set<URI>> reverseLinks;
 	public final Map<URI, Set<String>> invalidUrls;
 	public final Map<URI, String> redirects;
+	public final Map<URI, String> reasons;
 	protected final RunConfig config;
 	private boolean capReached = false;
 
-	public Status(Logger logger, RunConfig config, Map<URI, Integer> statuses, Set<URI> urls, Map<URI, Set<URI>> reverseLinks, Map<URI, Set<String>> invalidUrls, Map<URI, String> redirects) {
+	public Status(Logger logger, RunConfig config, Map<URI, Integer> statuses, Set<URI> urls, Map<URI, Set<URI>> reverseLinks, Map<URI, Set<String>> invalidUrls, Map<URI, String> redirects, Map<URI, String> reasons) {
 		this.config = config;
 		this.logger = logger;
 		this.statuses = statuses;
@@ -30,6 +31,7 @@ public class Status {
 		this.reverseLinks = reverseLinks;
 		this.invalidUrls = invalidUrls;
 		this.redirects = redirects;
+		this.reasons = reasons;
 	}
 
 	/** Applies --reset, --resume or --recheck to the stored state; a backend calls this once it is fully constructed. */
@@ -89,6 +91,7 @@ public class Status {
 		reverseLinks.clear();
 		invalidUrls.clear();
 		redirects.clear();
+		reasons.clear();
 	}
 
 	/** A copy of all statuses; backends override this with a bulk read. */
@@ -111,7 +114,8 @@ public class Status {
 			int code = r.getValue();
 			if (LinkChecker.isReportable(code)) {
 				String location = redirects.get(r.getKey());
-				System.out.printf("[%d] at %s%s (referred by following urls:)\n", code, r.getKey(), location == null ? "" : " => " + location);
+				String reason = reasons.get(r.getKey());
+				System.out.printf("[%d%s] at %s%s (referred by following urls:)\n", code, reason == null ? "" : " " + reason, r.getKey(), location == null ? "" : " => " + location);
 				for (URI referredBy : reverseLinks.get(r.getKey())) {
 					System.out.printf(" + %s\n", referredBy);
 				}
@@ -154,9 +158,13 @@ public class Status {
 		URI page = fetched.getUri();
 		int code = fetched.getStatusCode();
 		statuses.put(page, code);
-		if (!LinkChecker.isReportable(code)) {
-			// Only broken and redirected links are reported with their referers.
+		if (!LinkChecker.isReportable(code) && !keepsReferers(page)) {
 			reverseLinks.remove(page);
+		}
+		if (fetched.getReason() != null) {
+			reasons.put(page, fetched.getReason());
+		} else if (LinkChecker.isReportable(code)) {
+			reasons.remove(page);
 		}
 		if (fetched.getRedirectLocation() != null) {
 			redirects.put(page, fetched.getRedirectLocation());
@@ -184,7 +192,7 @@ public class Status {
 		List<URI> toRefer = new ArrayList<>();
 		for (URI link : candidates) {
 			Integer status = known.get(link);
-			if (status != null && !LinkChecker.isReportable(status)) {
+			if (status != null && !LinkChecker.isReportable(status) && !keepsReferers(link)) {
 				continue;
 			}
 			if (status == null) {
@@ -194,6 +202,11 @@ public class Status {
 		}
 		queue(toQueue);
 		addReferers(page, toRefer);
+	}
+
+	/** Broken and redirected links keep their referers; with --external-referers, every external link does. */
+	public boolean keepsReferers(URI link) {
+		return config.keepsExternalReferers() && !config.isLocal(link);
 	}
 
 	protected Map<URI, Integer> knownStatuses(Collection<URI> links) {

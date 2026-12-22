@@ -77,7 +77,8 @@ public class Redis extends Status {
 			new SerializedSortedSet<>(uriSerializer, redis, config.prefixKeyName("urls")),
 			reverse,
 			new RedisMappedSet<>(uriSerializer, Serializers.of(String.class), redis, config.prefixKeyName("invalidUrls")),
-			new SerializedHashMap<>(uriSerializer, stringSerializer, redis, config.prefixKeyName("redirects"))
+			new SerializedHashMap<>(uriSerializer, stringSerializer, redis, config.prefixKeyName("redirects")),
+			new SerializedHashMap<>(uriSerializer, stringSerializer, redis, config.prefixKeyName("reasons"))
 		);
 		this.redis = redis;
 		this.reverse = reverse;
